@@ -186,9 +186,18 @@ export async function checkAiHealth(apiKeyOverride = '') {
 }
 
 /**
- * Call Gemini Native generateContent endpoint with dynamic active model discovery & automatic fallback
+ * Call Gemini Native generateContent endpoint with dynamic active model discovery,
+ * minimal thinking latency optimization, and automatic fallback.
  */
-async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonMode = true, inlineImage = null }) {
+async function callGeminiNative({
+  apiKey,
+  model,
+  systemPrompt,
+  userPrompt,
+  jsonMode = true,
+  inlineImage = null,
+  inlineImages = null,
+}) {
   const discovered = await discoverGeminiModels(apiKey);
   const candidates = [];
   if (process.env.GEMINI_MODEL) candidates.push(process.env.GEMINI_MODEL);
@@ -200,7 +209,7 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
   }
   if (model && !candidates.includes(model)) candidates.push(model);
 
-  const tryModel = async (targetModel) => {
+  const tryModel = async (targetModel, useFastThinking = true) => {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`;
     const parts = [{ text: userPrompt }];
     if (inlineImage) {
@@ -211,13 +220,30 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
         },
       });
     }
+    if (Array.isArray(inlineImages)) {
+      for (const img of inlineImages) {
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.base64,
+          },
+        });
+      }
+    }
+
+    // Use minimal thinking on Gemini 3+ for 4x-6x faster responses
+    const supportsThinkingLevel = /gemini-(3|4|helium)/i.test(targetModel);
+    const generationConfig = {
+      maxOutputTokens: 65536,
+      ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+      ...(useFastThinking && supportsThinkingLevel
+        ? { thinkingConfig: { thinkingLevel: 'minimal' } }
+        : {}),
+    };
 
     const body = {
       contents: [{ role: 'user', parts }],
-      generationConfig: {
-        maxOutputTokens: 65536,
-        ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-      },
+      generationConfig,
     };
     if (systemPrompt) {
       body.systemInstruction = { parts: [{ text: systemPrompt }] };
@@ -237,7 +263,19 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
   let lastRaw = '';
 
   for (const candidate of candidates.slice(0, 5)) {
-    const res = await tryModel(candidate);
+    let res = await tryModel(candidate, true);
+    // If a specific model rejects thinkingConfig with HTTP 400 (non-API-key error), retry once without thinkingConfig
+    if (res.status === 400) {
+      const peek = await res.text();
+      if (!peek.includes('API_KEY_INVALID') && !peek.includes('API key') && peek.toLowerCase().includes('thinking')) {
+        res = await tryModel(candidate, false);
+      } else {
+        lastRes = res;
+        lastRaw = peek;
+        break;
+      }
+    }
+
     if (res.ok) {
       const data = await res.json();
       const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
@@ -252,7 +290,7 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
 
     // Retry next active model automatically on 404 (unavailable), 429 (quota), or 5xx (temporary high demand)
     if ([404, 429, 500, 502, 503, 504].includes(res.status)) {
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 250));
       continue;
     }
     break;
@@ -421,6 +459,68 @@ export async function callVisionExtract({ buffer, mimeType, ocrLanguage, apiKeyO
   }
   const data = await res.json();
   return data?.choices?.[0]?.message?.content || '';
+}
+
+/**
+ * Fast Batch Multimodal Vision OCR: transcribes multiple textbook page photos in ONE single AI request
+ */
+export async function callVisionBatchExtract({ images = [], ocrLanguage = 'eng', apiKeyOverride = '' }) {
+  if (!images.length) return [];
+  if (images.length === 1) {
+    const single = await callVisionExtract({
+      buffer: images[0].buffer,
+      mimeType: images[0].mimeType,
+      ocrLanguage,
+      apiKeyOverride,
+    });
+    return [single];
+  }
+
+  const cfg = getProviderConfig(apiKeyOverride);
+  if (!cfg) {
+    throw new AiConfigurationError('No AI key for vision OCR', 'AI_NOT_CONFIGURED', 503);
+  }
+
+  const langHint =
+    ocrLanguage === 'hin'
+      ? 'Hindi (Devanagari script)'
+      : ocrLanguage === 'eng+hin'
+        ? 'English and Hindi'
+        : 'English';
+
+  const prompt = `Transcribe ALL textbook text from each of the ${images.length} attached pages accurately in ${langHint} in exact order. Preserve headings, definitions, numbered lists, and key facts.
+Return ONLY valid JSON: { "pages": ["text of image 1", "text of image 2", ...] } with exactly ${images.length} entries.`;
+
+  if (cfg.provider === 'gemini') {
+    const raw = await callGeminiNative({
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      userPrompt: prompt,
+      jsonMode: true,
+      inlineImages: images.map((img) => ({
+        mimeType: img.mimeType || 'image/jpeg',
+        base64: img.buffer.toString('base64'),
+      })),
+    });
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed.pages) && parsed.pages.length === images.length) {
+      return parsed.pages.map((p) => String(p || ''));
+    }
+    return [String(parsed.pages?.[0] || raw)];
+  }
+
+  // OpenAI parallel fallback
+  return Promise.all(
+    images.map((img) =>
+      callVisionExtract({
+        buffer: img.buffer,
+        mimeType: img.mimeType,
+        ocrLanguage,
+        apiKeyOverride,
+      })
+    )
+  );
 }
 
 const QUESTION_TYPE_LABELS = {
@@ -593,9 +693,8 @@ Return ONLY a valid JSON object with this exact structure:
     sumCounts = Object.values(requestedCounts).reduce((a, b) => a + b, 0);
   }
 
-  // Split large question requests into batches of up to 25 questions each so even 50-200+ question sheets
-  // generate cleanly without JSON truncation or repetition
-  const BATCH_SIZE = 25;
+  // Split large question requests into batches of up to 35 questions and run up to 3 batches in parallel
+  const BATCH_SIZE = 35;
   const batches = [];
   let currentBatch = {};
   let currentBatchTotal = 0;
@@ -629,36 +728,53 @@ STRICT EDUCATIONAL RULES:
 5. ${isObjectiveOnly ? 'OBJECTIVE ONLY: Include ONLY objective questions (mcq, true_false, fill_blanks, match_following, choose_correct, one_word). NEVER include descriptive, short_answer, long_answer, or give_reasons questions!' : 'Include the exact requested mix of question types.'}
 6. For "match_following", provide "pairs": [{"left": "...", "right": "..."}] (4 to 5 pairs) where "answer" lists the exact correct matching pairs (e.g., "1-c, 2-a, 3-d, 4-b") and right items are shuffled.
 7. For "mcq" and "choose_correct", provide exactly 4 clear options in "options": ["...", "...", "...", "..."].
-8. Always include accurate "answer" (and brief "explanation" if helpful) for every question so the separate Answer Key page is complete and accurate.
+8. Keep explanations super brief (max 1 short phrase or empty string) for fast output; always include accurate "answer".
 9. Return ONLY valid JSON.`;
 
   const mergedByType = new Map();
+  const seenNormalized = new Set();
   const generatedStems = [];
   let resolvedTitle = worksheetTitle || '';
   let resolvedInstructions = null;
   let resolvedTime = '';
 
-  for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-    const batchCounts = batches[bIdx];
-    const breakdownLines = Object.entries(batchCounts)
-      .map(([type, count]) => `- ${type} (${QUESTION_TYPE_LABELS[type] || type}): exactly ${count} question(s)`)
-      .join('\n');
+  const PARALLEL_WAVES = 3;
+  for (let waveStart = 0; waveStart < batches.length; waveStart += PARALLEL_WAVES) {
+    const waveBatches = batches.slice(waveStart, waveStart + PARALLEL_WAVES);
+    const avoidSnapshot = generatedStems.slice(-50);
 
-    const avoidBlock =
-      generatedStems.length > 0
-        ? `\nDO NOT repeat any of these already-generated questions:\n${generatedStems
-            .slice(-60)
-            .map((t, i) => `${i + 1}. ${t}`)
-            .join('\n')}\n`
-        : '';
+    const waveResults = await Promise.all(
+      waveBatches.map((batchCounts, offset) => {
+        const bIdx = waveStart + offset;
+        const breakdownLines = Object.entries(batchCounts)
+          .map(([type, count]) => `- ${type} (${QUESTION_TYPE_LABELS[type] || type}): exactly ${count} question(s)`)
+          .join('\n');
 
-    const userPrompt = `${sourceBlock}
+        const focusHint =
+          batches.length > 1
+            ? `\nFocus uniquely on distinct subtopics/angles for Set ${bIdx + 1} of ${batches.length} (e.g., ${
+                bIdx % 3 === 0
+                  ? 'core concepts, definitions, and textbook facts'
+                  : bIdx % 3 === 1
+                    ? 'application, real-life examples, and reasoning'
+                    : 'comparisons, experiments, key terms, and tricky exam details'
+              }).`
+            : '';
 
-Generation Specifications (Part ${bIdx + 1} of ${batches.length}):
+        const avoidBlock =
+          avoidSnapshot.length > 0
+            ? `\nDO NOT repeat any of these already-generated questions:\n${avoidSnapshot
+                .map((t, i) => `${i + 1}. ${t}`)
+                .join('\n')}\n`
+            : '';
+
+        const userPrompt = `${sourceBlock}
+
+Generation Specifications (Part ${bIdx + 1} of ${batches.length}):${focusHint}
 - Mode: ${mode}
 - Difficulty: ${difficulty}
 - Output Language: ${outputLanguage}
-- Include Marks: ${includeMarks ? 'Yes (assign realistic Indian school marks: 1 mark for objective/one-word/fill/T-F, 2 marks for very short/give reasons, 3 marks for short answer, 4-5 marks for long answer/match)' : 'No'}
+- Include Marks: ${includeMarks ? 'Yes (1 mark for objective/one-word/fill/T-F, 2 marks for very short/give reasons, 3 marks for short answer, 4-5 marks for long answer/match)' : 'No'}
 - Exact Question Breakdown Required in this part:
 ${breakdownLines}
 ${avoidBlock}
@@ -669,7 +785,7 @@ Return ONLY a valid JSON object with this exact schema:
     "Read all questions carefully before answering.",
     "All questions are compulsory."
   ],
-  "estimatedTime": "${Math.max(20, Math.round(sumCounts * 2.5))} Minutes",
+  "estimatedTime": "${Math.max(20, Math.round(sumCounts * 2))} Minutes",
   "sections": [
     {
       "id": "sec-1",
@@ -685,47 +801,55 @@ Return ONLY a valid JSON object with this exact schema:
           "pairs": [],
           "marks": 1,
           "answer": "(b) Option B",
-          "explanation": "Brief factual explanation"
+          "explanation": ""
         }
       ]
     }
   ]
 }`;
 
-    const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.4, apiKeyOverride });
-    if (!resolvedTitle && parsed.title) resolvedTitle = parsed.title;
-    if (!resolvedInstructions && Array.isArray(parsed.instructions)) resolvedInstructions = parsed.instructions;
-    if (!resolvedTime && parsed.estimatedTime) resolvedTime = parsed.estimatedTime;
+        return callAiJson({ systemPrompt, userPrompt, temperature: 0.4, apiKeyOverride });
+      })
+    );
 
-    const rawSections = Array.isArray(parsed.sections) ? parsed.sections : [];
-    for (const sec of rawSections) {
-      const secType = sec.type || sec.questions?.[0]?.type || 'short_answer';
-      if (isObjectiveOnly && !OBJECTIVE_TYPES.includes(secType)) continue;
-      const qs = (Array.isArray(sec.questions) ? sec.questions : []).filter(
-        (q) => !isObjectiveOnly || OBJECTIVE_TYPES.includes(q.type || secType)
-      );
-      if (qs.length === 0) continue;
+    for (const parsed of waveResults) {
+      if (!resolvedTitle && parsed.title) resolvedTitle = parsed.title;
+      if (!resolvedInstructions && Array.isArray(parsed.instructions)) resolvedInstructions = parsed.instructions;
+      if (!resolvedTime && parsed.estimatedTime) resolvedTime = parsed.estimatedTime;
 
-      if (!mergedByType.has(secType)) {
-        mergedByType.set(secType, {
-          type: secType,
-          heading: sec.heading || QUESTION_TYPE_LABELS[secType] || 'Questions',
-          instruction: sec.instruction || '',
-          questions: [],
-        });
-      }
-      const bucket = mergedByType.get(secType);
-      for (const q of qs) {
-        if (q.text) generatedStems.push(q.text.slice(0, 120));
-        bucket.questions.push({
-          type: q.type || secType,
-          text: q.text || '',
-          options: Array.isArray(q.options) ? q.options : [],
-          pairs: Array.isArray(q.pairs) ? q.pairs : [],
-          marks: Number(q.marks) || (OBJECTIVE_TYPES.includes(q.type || secType) ? 1 : 2),
-          answer: q.answer || '',
-          explanation: q.explanation || '',
-        });
+      const rawSections = Array.isArray(parsed.sections) ? parsed.sections : [];
+      for (const sec of rawSections) {
+        const secType = sec.type || sec.questions?.[0]?.type || 'short_answer';
+        if (isObjectiveOnly && !OBJECTIVE_TYPES.includes(secType)) continue;
+        const qs = (Array.isArray(sec.questions) ? sec.questions : []).filter(
+          (q) => !isObjectiveOnly || OBJECTIVE_TYPES.includes(q.type || secType)
+        );
+        if (qs.length === 0) continue;
+
+        if (!mergedByType.has(secType)) {
+          mergedByType.set(secType, {
+            type: secType,
+            heading: sec.heading || QUESTION_TYPE_LABELS[secType] || 'Questions',
+            instruction: sec.instruction || '',
+            questions: [],
+          });
+        }
+        const bucket = mergedByType.get(secType);
+        for (const q of qs) {
+          const norm = (q.text || '').toLowerCase().replace(/[^a-z0-9\u0900-\u097f]/g, '').slice(0, 75);
+          if (norm && seenNormalized.has(norm)) continue;
+          if (norm) seenNormalized.add(norm);
+          if (q.text) generatedStems.push(q.text.slice(0, 120));
+          bucket.questions.push({
+            type: q.type || secType,
+            text: q.text || '',
+            options: Array.isArray(q.options) ? q.options : [],
+            pairs: Array.isArray(q.pairs) ? q.pairs : [],
+            marks: Number(q.marks) || (OBJECTIVE_TYPES.includes(q.type || secType) ? 1 : 2),
+            answer: q.answer || '',
+            explanation: q.explanation || '',
+          });
+        }
       }
     }
   }

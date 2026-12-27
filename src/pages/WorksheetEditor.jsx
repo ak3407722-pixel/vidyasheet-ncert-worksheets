@@ -43,21 +43,57 @@ const TYPE_OPTIONS = [
 ];
 
 /**
- * Estimates vertical weight of a question so we cleanly paginate across A4 pages
- * without clipping text at page boundaries.
+ * Estimates vertical weight of a question based on layout density so each A4 page
+ * packs maximum questions cleanly without overflowing page margins.
  */
-function questionWeight(q) {
-  if (q.type === 'match_following') return 4.2;
-  if (q.type === 'mcq' || q.type === 'choose_correct') return 2.4;
-  if (q.type === 'long_answer') return 3.8;
-  if (q.type === 'short_answer' || q.type === 'give_reasons') return 2.8;
-  if (q.type === 'very_short') return 2.1;
-  return 1.5;
+function questionWeight(q, density = 'compact') {
+  const withLines = density === 'lines';
+  const textLen = (q.text || '').length;
+  const extraLines = textLen > 125 ? Math.ceil((textLen - 125) / 110) * 0.45 : 0;
+
+  if (q.type === 'match_following') {
+    const pairCount = q.pairs?.length || 4;
+    return (density === 'compact' ? 2.6 : 3.4) + pairCount * 0.35;
+  }
+  if (q.type === 'mcq' || q.type === 'choose_correct') {
+    return (density === 'compact' ? 1.85 : 2.3) + extraLines;
+  }
+  if (q.type === 'long_answer') {
+    return (withLines ? 3.8 : density === 'compact' ? 1.35 : 1.75) + extraLines;
+  }
+  if (q.type === 'short_answer' || q.type === 'give_reasons') {
+    return (withLines ? 2.8 : density === 'compact' ? 1.2 : 1.55) + extraLines;
+  }
+  if (q.type === 'very_short') {
+    return (withLines ? 2.0 : density === 'compact' ? 1.05 : 1.35) + extraLines;
+  }
+  return (density === 'compact' ? 1.0 : 1.3) + extraLines;
 }
 
-function paginateSections(sections, fontSize) {
-  const firstPageLimit = fontSize === 'large' ? 14 : fontSize === 'small' ? 20 : 17;
-  const nextPageLimit = fontSize === 'large' ? 18 : fontSize === 'small' ? 25 : 21;
+function paginateSections(sections, fontSize, density = 'compact') {
+  const isCompact = density === 'compact';
+  const firstPageLimit = isCompact
+    ? fontSize === 'large'
+      ? 22
+      : fontSize === 'small'
+        ? 33
+        : 28
+    : fontSize === 'large'
+      ? 16
+      : fontSize === 'small'
+        ? 23
+        : 19;
+  const nextPageLimit = isCompact
+    ? fontSize === 'large'
+      ? 27
+      : fontSize === 'small'
+        ? 40
+        : 34
+    : fontSize === 'large'
+      ? 20
+      : fontSize === 'small'
+        ? 28
+        : 24;
 
   const pages = [];
   let current = [];
@@ -67,12 +103,13 @@ function paginateSections(sections, fontSize) {
 
   for (let sIdx = 0; sIdx < sections.length; sIdx++) {
     const sec = sections[sIdx];
-    const headerCost = 1.4;
+    const headerCost = isCompact ? 1.15 : 1.45;
     let secChunk = null;
 
     for (let qIdx = 0; qIdx < sec.questions.length; qIdx++) {
       const q = sec.questions[qIdx];
-      const cost = questionWeight(q) + (secChunk ? 0 : headerCost);
+      const qCost = questionWeight(q, density);
+      const cost = qCost + (secChunk ? 0 : headerCost);
 
       if (used + cost > limit && current.length > 0) {
         pages.push(current);
@@ -97,7 +134,7 @@ function paginateSections(sections, fontSize) {
       }
 
       secChunk.questions.push({ ...q, qIndex: qIdx, displayNumber: globalQNum++ });
-      used += questionWeight(q);
+      used += qCost;
     }
   }
 
@@ -209,6 +246,8 @@ export default function WorksheetEditor() {
   const isNotes = worksheet?.content?.kind === 'notes' || worksheet?.mode === 'notes';
   const customization = worksheet?.customization || {};
   const fontSize = customization.fontSize || 'medium';
+  const density = customization.density || 'compact';
+  const isCompact = density === 'compact';
   const includeAnswerKey = customization.includeAnswerKey !== false;
   const includeMarks = customization.includeMarks !== false;
   const includeStudentFields = customization.includeStudentFields !== false;
@@ -224,11 +263,11 @@ export default function WorksheetEditor() {
   }, [sections, isNotes]);
 
   const paginatedPages = useMemo(
-    () => (isNotes ? [] : paginateSections(sections, fontSize)),
-    [sections, fontSize, isNotes]
+    () => (isNotes ? [] : paginateSections(sections, fontSize, density)),
+    [sections, fontSize, density, isNotes]
   );
 
-  // Build flat answer key list matching global display numbers
+  // Build flat answer key list matching global display numbers, paginated cleanly for large sheets
   const answerKeyRows = useMemo(() => {
     if (isNotes) return [];
     const rows = [];
@@ -246,6 +285,16 @@ export default function WorksheetEditor() {
     }
     return rows;
   }, [sections, isNotes]);
+
+  const answerKeyPages = useMemo(() => {
+    if (answerKeyRows.length === 0) return [];
+    const perPage = isCompact ? 44 : 26;
+    const chunks = [];
+    for (let i = 0; i < answerKeyRows.length; i += perPage) {
+      chunks.push(answerKeyRows.slice(i, i + perPage));
+    }
+    return chunks;
+  }, [answerKeyRows, isCompact]);
 
   const showToast = (msg) => {
     setSavedToast(msg);
@@ -641,6 +690,28 @@ export default function WorksheetEditor() {
                 </button>
               ))}
             </div>
+
+            {/* Page Density Switcher */}
+            {!isNotes && (
+              <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 text-xs">
+                {[
+                  { id: 'compact', label: 'Max / Page' },
+                  { id: 'standard', label: 'Standard' },
+                  { id: 'lines', label: 'Writing Lines' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateCustomization({ density: opt.id })}
+                    className={`px-2 py-0.5 rounded font-bold ${
+                      density === opt.id ? 'bg-white text-brand-700 shadow-2xs' : 'text-slate-600'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {!isNotes && (
@@ -922,7 +993,7 @@ export default function WorksheetEditor() {
                 {/* Per-Page Action Strip (Non-Printable) */}
                 <div className="no-print w-[794px] flex items-center justify-between text-xs text-slate-500 px-1">
                   <span className="font-bold">
-                    Page {pageIdx + 1} of {paginatedPages.length + (includeAnswerKey ? 1 : 0)} — Question Paper
+                    Page {pageIdx + 1} of {paginatedPages.length + (includeAnswerKey ? answerKeyPages.length : 0)} — Question Paper
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -947,11 +1018,11 @@ export default function WorksheetEditor() {
                 <article
                   ref={(el) => registerPageRef(el, pageIdx)}
                   data-page-label={`worksheet-p${pageIdx + 1}`}
-                  className={`a4-sheet ${fontClass}`}
+                  className={`a4-sheet ${isCompact ? 'a4-sheet-compact' : ''} ${fontClass}`}
                 >
                   {/* Full School Exam Header on Page 1 */}
                   {pageIdx === 0 ? (
-                    <header className="border-b-2 border-slate-900 pb-3.5 mb-5">
+                    <header className={`border-b-2 border-slate-900 ${isCompact ? 'pb-2 mb-3' : 'pb-3.5 mb-5'}`}>
                       <div className="text-center">
                         {editMode ? (
                           <div className="space-y-1.5 mb-2">
@@ -970,18 +1041,18 @@ export default function WorksheetEditor() {
                         ) : (
                           <>
                             {worksheet.schoolName && (
-                              <p className="text-sm font-bold uppercase tracking-widest text-slate-800">
+                              <p className={`${isCompact ? 'text-xs' : 'text-sm'} font-bold uppercase tracking-widest text-slate-800`}>
                                 {worksheet.schoolName}
                               </p>
                             )}
-                            <h2 className="text-xl font-extrabold text-slate-950 tracking-tight mt-0.5">
+                            <h2 className={`${isCompact ? 'text-lg' : 'text-xl'} font-extrabold text-slate-950 tracking-tight mt-0.5`}>
                               {worksheet.title}
                             </h2>
                           </>
                         )}
                       </div>
 
-                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800 border-t border-slate-300 pt-2">
+                      <div className={`${isCompact ? 'mt-1.5 pt-1.5 text-[11px]' : 'mt-2.5 pt-2 text-xs'} flex flex-wrap items-center justify-between gap-2 font-bold text-slate-800 border-t border-slate-300`}>
                         <span>
                           Class: {worksheet.classNum || '—'} &nbsp;|&nbsp; Subject: {worksheet.subject || '—'}
                         </span>
@@ -992,38 +1063,38 @@ export default function WorksheetEditor() {
                       </div>
 
                       {chapterLabel && (
-                        <p className="text-xs text-slate-700 mt-1">
+                        <p className={`${isCompact ? 'text-[11px] mt-0.5' : 'text-xs mt-1'} text-slate-700`}>
                           <span className="font-bold">Chapter(s):</span> {chapterLabel}
                           {worksheet.textbookTitle ? ` (${worksheet.textbookTitle})` : ''}
                         </p>
                       )}
 
                       {includeStudentFields && (
-                        <div className="mt-3 grid grid-cols-12 gap-3 text-xs font-semibold text-slate-800 pt-2 border-t border-dashed border-slate-300">
+                        <div className={`${isCompact ? 'mt-2 pt-1.5 text-[11px]' : 'mt-3 pt-2 text-xs'} grid grid-cols-12 gap-3 font-semibold text-slate-800 border-t border-dashed border-slate-300`}>
                           <div className="col-span-6 flex items-end gap-1.5">
                             <span className="shrink-0">Student Name:</span>
-                            <span className="flex-1 border-b border-slate-500 h-4" />
+                            <span className="flex-1 border-b border-slate-500 h-3.5" />
                           </div>
                           <div className="col-span-3 flex items-end gap-1.5">
                             <span className="shrink-0">Roll No:</span>
-                            <span className="flex-1 border-b border-slate-500 h-4" />
+                            <span className="flex-1 border-b border-slate-500 h-3.5" />
                           </div>
                           <div className="col-span-3 flex items-end gap-1.5">
                             <span className="shrink-0">Date:</span>
-                            <span className="flex-1 border-b border-slate-500 h-4" />
+                            <span className="flex-1 border-b border-slate-500 h-3.5" />
                           </div>
                         </div>
                       )}
 
                       {worksheet.content?.instructions?.length > 0 && (
-                        <div className="mt-2.5 text-[11.5px] text-slate-700 italic">
-                          <span className="font-bold not-italic">General Instructions: </span>
+                        <div className={`${isCompact ? 'mt-1.5 text-[10.5px]' : 'mt-2.5 text-[11.5px]'} text-slate-700 italic`}>
+                          <span className="font-bold not-italic">Instructions: </span>
                           {worksheet.content.instructions.join(' • ')}
                         </div>
                       )}
                     </header>
                   ) : (
-                    <div className="border-b border-slate-300 pb-2 mb-4 flex items-center justify-between text-xs font-bold text-slate-600">
+                    <div className={`border-b border-slate-300 ${isCompact ? 'pb-1.5 mb-2.5 text-[11px]' : 'pb-2 mb-4 text-xs'} flex items-center justify-between font-bold text-slate-600`}>
                       <span>{worksheet.title}</span>
                       <span>
                         Class {worksheet.classNum} • {worksheet.subject} (Page {pageIdx + 1})
@@ -1032,11 +1103,11 @@ export default function WorksheetEditor() {
                   )}
 
                   {/* Sections & Questions */}
-                  <div className="space-y-5 flex-1">
+                  <div className={`${isCompact ? 'space-y-3' : 'space-y-5'} flex-1`}>
                     {pageSections.map((sec) => (
-                      <section key={`${sec.id}-${pageIdx}`} className="space-y-3">
-                        <div className="border-b border-slate-800 pb-1 flex items-center justify-between gap-2">
-                          <div className="flex-1">
+                      <section key={`${sec.id}-${pageIdx}`} className={isCompact ? 'space-y-1.5' : 'space-y-3'}>
+                        <div className={`border-b border-slate-800 ${isCompact ? 'pb-0.5' : 'pb-1'} flex items-center justify-between gap-2`}>
+                          <div className="flex-1 flex flex-wrap items-baseline justify-between gap-2">
                             {editMode && !sec.isContinuation ? (
                               <input
                                 value={sec.heading}
@@ -1047,12 +1118,12 @@ export default function WorksheetEditor() {
                               <h3 className="font-extrabold text-slate-950">{sec.heading}</h3>
                             )}
                             {sec.instruction && (
-                              <p className="text-[0.88em] text-slate-600 italic">{sec.instruction}</p>
+                              <p className="text-[0.86em] text-slate-600 italic">{sec.instruction}</p>
                             )}
                           </div>
                         </div>
 
-                        <div className="space-y-3.5">
+                        <div className={isCompact ? 'space-y-1.5' : 'space-y-3.5'}>
                           {sec.questions.map((q) => {
                             const isRegen = regenKey === `${sec.sectionIndex}-${q.qIndex}`;
                             return (
@@ -1063,8 +1134,8 @@ export default function WorksheetEditor() {
                                 }`}
                               >
                                 {/* Question Header Row */}
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="flex items-start gap-2 flex-1">
+                                <div className="flex items-start justify-between gap-2.5">
+                                  <div className="flex items-start gap-1.5 flex-1">
                                     <span className="font-bold text-slate-900 shrink-0">Q{q.displayNumber}.</span>
                                     <div className="flex-1">
                                       {editMode ? (
@@ -1077,14 +1148,25 @@ export default function WorksheetEditor() {
                                           className="w-full border border-slate-300 rounded px-2 py-1 text-inherit bg-white"
                                         />
                                       ) : (
-                                        <p className="text-slate-900 font-medium">{q.text}</p>
+                                        <p className="text-slate-900 font-medium">
+                                          {q.text}
+                                          {q.type === 'true_false' && (
+                                            <span className="ml-2 text-[0.88em] text-slate-600 font-normal">
+                                              [ True / False ]
+                                            </span>
+                                          )}
+                                        </p>
                                       )}
 
                                       {/* MCQ / Choose Correct Options */}
                                       {q.options?.length > 0 && (
-                                        <div className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1.5 pl-1">
+                                        <div
+                                          className={`${
+                                            isCompact ? 'mt-0.5 gap-x-4 gap-y-0.5' : 'mt-2 gap-x-6 gap-y-1.5'
+                                          } grid grid-cols-2 pl-1`}
+                                        >
                                           {q.options.map((opt, oIdx) => (
-                                            <div key={oIdx} className="flex items-start gap-1.5">
+                                            <div key={oIdx} className="flex items-start gap-1">
                                               <span className="font-semibold text-slate-700">
                                                 ({String.fromCharCode(97 + oIdx)})
                                               </span>
@@ -1110,13 +1192,13 @@ export default function WorksheetEditor() {
 
                                       {/* Match the Following Table */}
                                       {q.type === 'match_following' && q.pairs?.length > 0 && (
-                                        <table className="mt-2 w-full border-collapse border border-slate-400 text-[0.92em]">
+                                        <table className={`${isCompact ? 'mt-1 text-[0.9em]' : 'mt-2 text-[0.92em]'} w-full border-collapse border border-slate-400`}>
                                           <thead>
                                             <tr className="bg-slate-100">
-                                              <th className="border border-slate-400 px-2.5 py-1 text-left w-1/2">
+                                              <th className="border border-slate-400 px-2 py-0.5 text-left w-1/2">
                                                 Column A
                                               </th>
-                                              <th className="border border-slate-400 px-2.5 py-1 text-left w-1/2">
+                                              <th className="border border-slate-400 px-2 py-0.5 text-left w-1/2">
                                                 Column B
                                               </th>
                                             </tr>
@@ -1124,10 +1206,10 @@ export default function WorksheetEditor() {
                                           <tbody>
                                             {q.pairs.map((pair, pIdx) => (
                                               <tr key={pIdx}>
-                                                <td className="border border-slate-400 px-2.5 py-1">
+                                                <td className="border border-slate-400 px-2 py-0.5">
                                                   {pIdx + 1}. {pair.left}
                                                 </td>
-                                                <td className="border border-slate-400 px-2.5 py-1">
+                                                <td className="border border-slate-400 px-2 py-0.5">
                                                   ({String.fromCharCode(97 + pIdx)}) {pair.right}
                                                 </td>
                                               </tr>
@@ -1136,15 +1218,9 @@ export default function WorksheetEditor() {
                                         </table>
                                       )}
 
-                                      {/* True/False writing bracket */}
-                                      {q.type === 'true_false' && !editMode && (
-                                        <div className="mt-1 text-xs text-slate-600">
-                                          [ &nbsp;&nbsp; True &nbsp;&nbsp; / &nbsp;&nbsp; False &nbsp;&nbsp; ]
-                                        </div>
-                                      )}
-
-                                      {/* Writing space lines for descriptive questions */}
+                                      {/* Writing space lines ONLY when Writing Lines mode is selected */}
                                       {!editMode &&
+                                        density === 'lines' &&
                                         ['very_short', 'short_answer', 'give_reasons', 'long_answer'].includes(
                                           q.type
                                         ) && (
@@ -1172,7 +1248,6 @@ export default function WorksheetEditor() {
                                           <input
                                             type="number"
                                             min="1"
-                                            max="20"
                                             value={q.marks || 1}
                                             onChange={(e) =>
                                               updateQuestion(sec.sectionIndex, q.qIndex, {
@@ -1188,8 +1263,8 @@ export default function WorksheetEditor() {
 
                                   {/* Marks Badge */}
                                   {includeMarks && !editMode && (
-                                    <span className="text-xs font-bold text-slate-700 shrink-0">
-                                      [{q.marks || 1} {Number(q.marks) === 1 ? 'Mark' : 'Marks'}]
+                                    <span className="text-[11px] font-bold text-slate-700 shrink-0">
+                                      [{q.marks || 1}M]
                                     </span>
                                   )}
                                 </div>
@@ -1243,7 +1318,7 @@ export default function WorksheetEditor() {
                   </div>
 
                   {/* A4 Footer */}
-                  <footer className="mt-6 pt-3 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500">
+                  <footer className={`${isCompact ? 'mt-3 pt-2 text-[10px]' : 'mt-6 pt-3 text-[11px]'} border-t border-slate-200 flex items-center justify-between text-slate-500`}>
                     <span>{worksheet.textbookTitle || 'NCERT Practice Material'}</span>
                     <span>
                       Page {pageIdx + 1} of {paginatedPages.length}
@@ -1253,72 +1328,86 @@ export default function WorksheetEditor() {
               </div>
             ))}
 
-            {/* SEPARATE ANSWER KEY A4 PAGE */}
-            {includeAnswerKey && answerKeyRows.length > 0 && (
-              <div className="flex flex-col items-center gap-2">
-                <div className="no-print w-[794px] flex items-center justify-between text-xs text-slate-500 px-1">
-                  <span className="font-bold flex items-center gap-1.5 text-emerald-700">
-                    <KeyRound className="w-3.5 h-3.5" />
-                    Separate Answer Key Page (Exported on its own A4 page)
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleExportSinglePage(paginatedPages.length, 'png')}
-                      className="text-brand-700 font-bold hover:underline"
-                    >
-                      Download Answer Key PNG
-                    </button>
-                    <span>•</span>
-                    <button
-                      type="button"
-                      onClick={() => handleExportSinglePage(paginatedPages.length, 'jpeg')}
-                      className="text-indigo-700 font-bold hover:underline"
-                    >
-                      JPG
-                    </button>
-                  </div>
-                </div>
-
-                <article
-                  ref={(el) => registerPageRef(el, paginatedPages.length)}
-                  data-page-label="answer-key"
-                  className={`a4-sheet ${fontClass}`}
-                >
-                  <header className="border-b-2 border-emerald-800 pb-3 mb-5 text-center">
-                    <span className="inline-block px-3 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-xs font-extrabold uppercase tracking-wider mb-1">
-                      Teacher / Parent Answer Key
-                    </span>
-                    <h2 className="text-lg font-extrabold text-slate-950">{worksheet.title}</h2>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Class {worksheet.classNum} • {worksheet.subject} • {chapterLabel}
-                    </p>
-                  </header>
-
-                  <div className="space-y-2.5 flex-1">
-                    {answerKeyRows.map((row) => (
-                      <div
-                        key={row.number}
-                        className="flex items-start gap-2.5 pb-2 border-b border-slate-100"
-                      >
-                        <span className="font-extrabold text-emerald-800 shrink-0 w-9">Q{row.number}.</span>
-                        <div className="flex-1">
-                          <p className="text-slate-900 font-medium">{row.answer}</p>
-                          {row.explanation && (
-                            <p className="text-[0.86em] text-slate-500 mt-0.5">{row.explanation}</p>
-                          )}
-                        </div>
+            {/* SEPARATE ANSWER KEY A4 PAGES (2-Column Compact Grid when Max/Page is active) */}
+            {includeAnswerKey &&
+              answerKeyPages.map((akRows, akIdx) => {
+                const refIndex = paginatedPages.length + akIdx;
+                return (
+                  <div key={`ak-page-${akIdx}`} className="flex flex-col items-center gap-2">
+                    <div className="no-print w-[794px] flex items-center justify-between text-xs text-slate-500 px-1">
+                      <span className="font-bold flex items-center gap-1.5 text-emerald-700">
+                        <KeyRound className="w-3.5 h-3.5" />
+                        Separate Answer Key Page {answerKeyPages.length > 1 ? `${akIdx + 1}/${answerKeyPages.length}` : ''}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleExportSinglePage(refIndex, 'png')}
+                          className="text-brand-700 font-bold hover:underline"
+                        >
+                          Download Answer Key PNG
+                        </button>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={() => handleExportSinglePage(refIndex, 'jpeg')}
+                          className="text-indigo-700 font-bold hover:underline"
+                        >
+                          JPG
+                        </button>
                       </div>
-                    ))}
-                  </div>
+                    </div>
 
-                  <footer className="mt-6 pt-3 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500">
-                    <span>Answer Key — {worksheet.title}</span>
-                    <span>Confidential • For Reference</span>
-                  </footer>
-                </article>
-              </div>
-            )}
+                    <article
+                      ref={(el) => registerPageRef(el, refIndex)}
+                      data-page-label={`answer-key-${akIdx + 1}`}
+                      className={`a4-sheet ${isCompact ? 'a4-sheet-compact' : ''} ${fontClass}`}
+                    >
+                      <header className={`border-b-2 border-emerald-800 ${isCompact ? 'pb-2 mb-3' : 'pb-3 mb-5'} text-center`}>
+                        <span className="inline-block px-3 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-[11px] font-extrabold uppercase tracking-wider mb-1">
+                          Teacher / Parent Answer Key {answerKeyPages.length > 1 ? `(Page ${akIdx + 1})` : ''}
+                        </span>
+                        <h2 className={`${isCompact ? 'text-base' : 'text-lg'} font-extrabold text-slate-950`}>
+                          {worksheet.title}
+                        </h2>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Class {worksheet.classNum} • {worksheet.subject} • {chapterLabel}
+                        </p>
+                      </header>
+
+                      <div
+                        className={
+                          isCompact
+                            ? 'grid grid-cols-2 gap-x-5 gap-y-1.5 content-start flex-1'
+                            : 'space-y-2.5 flex-1'
+                        }
+                      >
+                        {akRows.map((row) => (
+                          <div
+                            key={row.number}
+                            className={`flex items-start gap-2 ${isCompact ? 'pb-1 border-b border-slate-100 text-[0.92em]' : 'pb-2 border-b border-slate-100'}`}
+                          >
+                            <span className="font-extrabold text-emerald-800 shrink-0 w-8">Q{row.number}.</span>
+                            <div className="flex-1 min-w-0">
+                              <p className="text-slate-900 font-medium break-words">{row.answer}</p>
+                              {row.explanation && !isCompact && (
+                                <p className="text-[0.86em] text-slate-500 mt-0.5">{row.explanation}</p>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <footer className={`${isCompact ? 'mt-3 pt-2 text-[10px]' : 'mt-6 pt-3 text-[11px]'} border-t border-slate-200 flex items-center justify-between text-slate-500`}>
+                        <span>Answer Key — {worksheet.title}</span>
+                        <span>
+                          Page {akIdx + 1} of {answerKeyPages.length}
+                        </span>
+                      </footer>
+                    </article>
+                  </div>
+                );
+              })}
           </>
         )}
         </div>
