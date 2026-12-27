@@ -5,9 +5,18 @@
  * or a user-supplied browser session key via request header (never logged or stored).
  */
 
-const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const FALLBACK_GEMINI_MODEL = 'gemini-2.0-flash';
+const PREFERRED_GEMINI_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+];
+const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || PREFERRED_GEMINI_MODELS[0];
 const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+
+// Cache discovered models per API key fingerprint for 15 minutes
+const discoveredModelCache = new Map();
 
 export class AiConfigurationError extends Error {
   constructor(message, code = 'AI_NOT_CONFIGURED', status = 503) {
@@ -15,6 +24,65 @@ export class AiConfigurationError extends Error {
     this.name = 'AiConfigurationError';
     this.code = code;
     this.status = status;
+  }
+}
+
+function getKeyFingerprint(apiKey) {
+  return `${apiKey.slice(0, 6)}:${apiKey.slice(-4)}:${apiKey.length}`;
+}
+
+function isUsableTextGeminiModel(m) {
+  const methods = m?.supportedGenerationMethods || [];
+  if (!methods.includes('generateContent')) return false;
+  const id = (m.name || '').replace(/^models\//, '').toLowerCase();
+  if (!id.startsWith('gemini-')) return false;
+  // Exclude specialized non-text-JSON models
+  const blocked = ['tts', 'image', 'embedding', 'live', 'audio', 'transcribe', 'robotics', 'decision', 'omni', 'veo', 'lyria'];
+  return !blocked.some((token) => id.includes(token));
+}
+
+async function discoverGeminiModels(apiKey) {
+  const fp = getKeyFingerprint(apiKey);
+  const cached = discoveredModelCache.get(fp);
+  if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
+    return cached.models;
+  }
+
+  try {
+    const res = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+      {
+        headers: { 'x-goog-api-key': apiKey },
+        signal: AbortSignal.timeout(7000),
+      }
+    );
+    if (!res.ok) return PREFERRED_GEMINI_MODELS;
+    const data = await res.json();
+    const availableIds = (data.models || [])
+      .filter(isUsableTextGeminiModel)
+      .map((m) => (m.name || '').replace(/^models\//, ''));
+
+    if (availableIds.length === 0) return PREFERRED_GEMINI_MODELS;
+
+    // Order: preferred current Flash models first, then any other flash models (newest first), then remaining text models
+    const ordered = [];
+    for (const pref of PREFERRED_GEMINI_MODELS) {
+      if (availableIds.includes(pref)) ordered.push(pref);
+    }
+    const otherFlash = availableIds
+      .filter((id) => !ordered.includes(id) && id.includes('flash'))
+      .sort()
+      .reverse();
+    const otherGeneral = availableIds
+      .filter((id) => !ordered.includes(id) && !id.includes('flash'))
+      .sort()
+      .reverse();
+
+    const finalList = [...ordered, ...otherFlash, ...otherGeneral].slice(0, 6);
+    discoveredModelCache.set(fp, { ts: Date.now(), models: finalList });
+    return finalList;
+  } catch {
+    return PREFERRED_GEMINI_MODELS;
   }
 }
 
@@ -54,20 +122,22 @@ export async function verifyApiKey(apiKey) {
   try {
     if (cfg.provider === 'gemini') {
       const res = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
         {
           headers: { 'x-goog-api-key': cfg.apiKey },
           signal: AbortSignal.timeout(7000),
         }
       );
       if (res.ok) {
+        const models = await discoverGeminiModels(cfg.apiKey);
+        const activeModel = process.env.GEMINI_MODEL || models[0] || DEFAULT_GEMINI_MODEL;
         return {
           configured: true,
           ready: true,
           provider: 'gemini',
-          model: cfg.model,
+          model: activeModel,
           source: cfg.source,
-          message: 'Google Gemini AI is connected and ready.',
+          message: `Google Gemini AI is connected and ready (${activeModel}).`,
         };
       }
       const errText = await res.text();
@@ -116,9 +186,20 @@ export async function checkAiHealth(apiKeyOverride = '') {
 }
 
 /**
- * Call Gemini Native generateContent endpoint (with automatic fallback model on 404)
+ * Call Gemini Native generateContent endpoint with dynamic active model discovery & automatic fallback
  */
-async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, temperature = 0.4, jsonMode = true, inlineImage = null }) {
+async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonMode = true, inlineImage = null }) {
+  const discovered = await discoverGeminiModels(apiKey);
+  const candidates = [];
+  if (process.env.GEMINI_MODEL) candidates.push(process.env.GEMINI_MODEL);
+  for (const m of discovered) {
+    if (!candidates.includes(m)) candidates.push(m);
+  }
+  for (const m of PREFERRED_GEMINI_MODELS) {
+    if (!candidates.includes(m)) candidates.push(m);
+  }
+  if (model && !candidates.includes(model)) candidates.push(model);
+
   const tryModel = async (targetModel) => {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`;
     const parts = [{ text: userPrompt }];
@@ -133,10 +214,7 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, tempe
 
     const body = {
       contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature,
-        ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-      },
+      ...(jsonMode ? { generationConfig: { responseMimeType: 'application/json' } } : {}),
     };
     if (systemPrompt) {
       body.systemInstruction = { parts: [{ text: systemPrompt }] };
@@ -152,40 +230,50 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, tempe
     });
   };
 
-  let res = await tryModel(model);
-  if (res.status === 404 && model !== FALLBACK_GEMINI_MODEL) {
-    res = await tryModel(FALLBACK_GEMINI_MODEL);
+  let lastRes = null;
+  let lastRaw = '';
+
+  for (const candidate of candidates.slice(0, 5)) {
+    const res = await tryModel(candidate);
+    if (res.ok) {
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+      if (!text) {
+        throw new AiConfigurationError('Gemini returned an empty response. Please try again.', 'AI_EMPTY_RESPONSE', 502);
+      }
+      return text;
+    }
+
+    lastRes = res;
+    lastRaw = await res.text();
+
+    // Retry next active model automatically on 404 (model unavailable) or 429 (quota on specific model)
+    if (res.status === 404 || res.status === 429) {
+      continue;
+    }
+    break;
   }
 
-  if (!res.ok) {
-    const raw = await res.text();
-    if (res.status === 400 || res.status === 401 || res.status === 403 || raw.includes('API_KEY_INVALID') || raw.includes('API key')) {
-      throw new AiConfigurationError(
-        'Your Gemini API key was rejected by Google. Please open "AI Key Settings" and enter a valid Gemini API key from Google AI Studio.',
-        'AI_KEY_INVALID',
-        401
-      );
-    }
-    if (res.status === 429) {
-      throw new AiConfigurationError(
-        'Gemini API rate limit reached. Please wait 20–30 seconds and try again.',
-        'AI_RATE_LIMITED',
-        429
-      );
-    }
+  const status = lastRes?.status || 502;
+  if (status === 400 || status === 401 || status === 403 || lastRaw.includes('API_KEY_INVALID') || lastRaw.includes('API key')) {
     throw new AiConfigurationError(
-      `Gemini AI error (HTTP ${res.status}): ${raw.slice(0, 240)}`,
-      'AI_UPSTREAM_ERROR',
-      502
+      'Your Gemini API key was rejected by Google. Please open "Connect AI Key" and enter a valid Gemini API key from Google AI Studio.',
+      'AI_KEY_INVALID',
+      401
     );
   }
-
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-  if (!text) {
-    throw new AiConfigurationError('Gemini returned an empty response. Please try again.', 'AI_EMPTY_RESPONSE', 502);
+  if (status === 429) {
+    throw new AiConfigurationError(
+      'Gemini API rate limit reached on all available models. Please wait 20–30 seconds and try again.',
+      'AI_RATE_LIMITED',
+      429
+    );
   }
-  return text;
+  throw new AiConfigurationError(
+    `Gemini AI error (HTTP ${status}): ${lastRaw.slice(0, 240)}`,
+    'AI_UPSTREAM_ERROR',
+    502
+  );
 }
 
 /**
