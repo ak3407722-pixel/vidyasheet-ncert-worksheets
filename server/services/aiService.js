@@ -247,8 +247,9 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
     lastRes = res;
     lastRaw = await res.text();
 
-    // Retry next active model automatically on 404 (model unavailable) or 429 (quota on specific model)
-    if (res.status === 404 || res.status === 429) {
+    // Retry next active model automatically on 404 (unavailable), 429 (quota), or 5xx (temporary high demand)
+    if ([404, 429, 500, 502, 503, 504].includes(res.status)) {
+      await new Promise((r) => setTimeout(r, 400));
       continue;
     }
     break;
@@ -267,6 +268,13 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
       'Gemini API rate limit reached on all available models. Please wait 20–30 seconds and try again.',
       'AI_RATE_LIMITED',
       429
+    );
+  }
+  if ([500, 502, 503, 504].includes(status)) {
+    throw new AiConfigurationError(
+      'Google Gemini servers are experiencing temporary high demand across fallback models. Please click Generate again in 10 seconds.',
+      'AI_TEMP_UNAVAILABLE',
+      503
     );
   }
   throw new AiConfigurationError(
