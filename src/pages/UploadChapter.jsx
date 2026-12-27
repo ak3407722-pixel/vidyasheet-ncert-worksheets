@@ -40,10 +40,7 @@ export default function UploadChapter({ onOpenAiSettings }) {
     const incoming = Array.from(fileList || []);
     if (incoming.length === 0) return;
     setError('');
-    setFiles((prev) => {
-      const merged = [...prev, ...incoming].slice(0, 10);
-      return merged;
-    });
+    setFiles((prev) => [...prev, ...incoming].slice(0, 100));
   };
 
   const removeFile = (index) => {
@@ -143,7 +140,7 @@ export default function UploadChapter({ onOpenAiSettings }) {
             Drop textbook chapter photos, scanned pages, or PDFs here
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Supports PNG, JPG, WebP, BMP, and PDF • Up to 10 files (15 MB each)
+            Supports PNG, JPG, WebP, BMP, and PDF • Up to 100 files (25 MB each)
           </p>
           <label className="mt-4 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-brand-700 hover:bg-brand-800 text-white text-xs font-bold cursor-pointer shadow-sm">
             <FileImage className="w-4 h-4" />
@@ -163,7 +160,7 @@ export default function UploadChapter({ onOpenAiSettings }) {
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                Selected Files ({files.length}/10)
+                Selected Files ({files.length})
               </span>
               <div className="flex items-center gap-2">
                 <label className="text-xs font-semibold text-slate-600">OCR Language:</label>
@@ -392,13 +389,14 @@ export default function UploadChapter({ onOpenAiSettings }) {
                 </div>
                 {mode !== 'notes' && (
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 mb-1">Questions</label>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">
+                      Questions <span className="font-normal text-slate-400">(unlimited)</span>
+                    </label>
                     <input
                       type="number"
-                      min="5"
-                      max="30"
+                      min="1"
                       value={totalQuestions}
-                      onChange={(e) => setTotalQuestions(Number(e.target.value))}
+                      onChange={(e) => setTotalQuestions(Math.max(1, Number(e.target.value) || 1))}
                       className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold"
                     />
                   </div>

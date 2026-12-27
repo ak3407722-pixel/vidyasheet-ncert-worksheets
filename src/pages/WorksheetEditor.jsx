@@ -21,6 +21,7 @@ import {
   KeyRound,
   Type,
   BookOpenText,
+  Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -127,6 +128,69 @@ export default function WorksheetEditor() {
     marks: 2,
     answer: '',
   });
+
+  // Bulk Upload / Paste Unlimited Practice Questions Modal
+  const [showBulkModal, setShowBulkModal] = useState(false);
+  const [bulkText, setBulkText] = useState('');
+  const [bulkType, setBulkType] = useState('short_answer');
+  const [bulkMarks, setBulkMarks] = useState(1);
+  const [bulkSectionIdx, setBulkSectionIdx] = useState(0);
+
+  const handleBulkFileSelected = async (file) => {
+    if (!file) return;
+    const text = await file.text();
+    setBulkText((prev) => (prev ? `${prev}\n${text}` : text));
+  };
+
+  const handleBulkImportSubmit = (e) => {
+    e.preventDefault();
+    const lines = bulkText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+
+    const imported = lines.map((line, idx) => {
+      // Optional format: "Question text | Answer" or plain "Question text"
+      const [qPart, ...ansParts] = line.split('|');
+      const cleanQ = qPart.replace(/^(?:Q?\d+[.):\-\s]+)/i, '').trim();
+      const ans = ansParts.join('|').trim();
+      return {
+        id: `q-bulk-${Date.now()}-${idx}`,
+        type: bulkType,
+        text: cleanQ || line,
+        options: [],
+        pairs: [],
+        marks: Math.max(1, Number(bulkMarks) || 1),
+        answer: ans || '',
+        explanation: '',
+      };
+    });
+
+    setWorksheet((prev) => {
+      const nextSections = [...(prev.content?.sections || [])];
+      if (nextSections.length === 0) {
+        nextSections.push({
+          id: 'sec-bulk',
+          type: bulkType,
+          heading: 'Section A: Practice Questions',
+          instruction: 'Answer the following questions.',
+          questions: imported,
+        });
+      } else {
+        const idx = Math.min(Number(bulkSectionIdx) || 0, nextSections.length - 1);
+        nextSections[idx] = {
+          ...nextSections[idx],
+          questions: [...nextSections[idx].questions, ...imported],
+        };
+      }
+      return { ...prev, content: { ...prev.content, sections: nextSections } };
+    });
+
+    setShowBulkModal(false);
+    setBulkText('');
+    showToast(`Added ${imported.length} practice questions!`);
+  };
 
   const pageRefs = useRef([]);
 
@@ -541,14 +605,24 @@ export default function WorksheetEditor() {
             </button>
 
             {!isNotes && (
-              <button
-                type="button"
-                onClick={() => setShowAddModal(true)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-bold"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Question
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowAddModal(true)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-bold"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Question
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBulkModal(true)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-800 text-xs font-bold"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Bulk Upload Questions
+                </button>
+              </>
             )}
 
             {/* Font Size Switcher */}
@@ -1339,7 +1413,6 @@ export default function WorksheetEditor() {
                   <input
                     type="number"
                     min="1"
-                    max="20"
                     value={newQ.marks}
                     onChange={(e) => setNewQ({ ...newQ, marks: Number(e.target.value) })}
                     className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold"
@@ -1361,6 +1434,120 @@ export default function WorksheetEditor() {
                 >
                   Add to Worksheet
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Upload / Paste Unlimited Practice Questions Modal */}
+      {showBulkModal && (
+        <div className="no-print fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">
+                  Bulk Upload / Paste Unlimited Practice Questions
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Paste as many questions as you want (one per line) or upload a .txt / .csv file — no limit!
+                </p>
+              </div>
+              <button onClick={() => setShowBulkModal(false)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleBulkImportSubmit} className="space-y-3">
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Question Type</label>
+                  <select
+                    value={bulkType}
+                    onChange={(e) => setBulkType(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs font-semibold bg-white"
+                  >
+                    {TYPE_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Target Section</label>
+                  <select
+                    value={bulkSectionIdx}
+                    onChange={(e) => setBulkSectionIdx(Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs font-semibold bg-white"
+                  >
+                    {sections.length === 0 ? (
+                      <option value={0}>Section A (New)</option>
+                    ) : (
+                      sections.map((s, idx) => (
+                        <option key={s.id || idx} value={idx}>
+                          {s.heading}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Marks Each</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={bulkMarks}
+                    onChange={(e) => setBulkMarks(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-700">
+                  Questions (1 per line • optional: <code className="bg-slate-100 px-1 rounded">Question | Answer</code>)
+                </label>
+                <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-800 text-xs font-bold cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  Load .txt / .csv
+                  <input
+                    type="file"
+                    accept=".txt,.csv,text/plain"
+                    onChange={(e) => handleBulkFileSelected(e.target.files?.[0])}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              <textarea
+                rows={9}
+                required
+                value={bulkText}
+                onChange={(e) => setBulkText(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 p-3 text-xs leading-relaxed font-mono"
+                placeholder={'1. How do ants recognise their friends? | By smell\n2. Which animal sleeps 17 hours a day? | Sloth\n3. Why are tigers endangered? | Due to poaching and habitat loss'}
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-xs font-bold text-brand-700">
+                  Detected: {bulkText.split(/\r?\n/).filter((l) => l.trim()).length} questions
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowBulkModal(false)}
+                    className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-xl bg-brand-700 hover:bg-brand-800 text-white text-xs font-bold"
+                  >
+                    Import All Questions
+                  </button>
+                </div>
               </div>
             </form>
           </div>

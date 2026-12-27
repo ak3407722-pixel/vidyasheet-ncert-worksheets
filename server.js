@@ -42,17 +42,17 @@ const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.HOST || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1');
 
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 function getRequestAiKey(req) {
   const hdr = req.headers['x-ai-api-key'];
   return typeof hdr === 'string' ? hdr.trim() : '';
 }
 
-// Configure Multer in-memory upload for images & PDFs (up to 10 files, 15MB each)
+// Configure Multer in-memory upload for images & PDFs (unlimited/up to 100 files, 25MB each)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024, files: 10 },
+  limits: { fileSize: 25 * 1024 * 1024, files: 100 },
   fileFilter: (_req, file, cb) => {
     const allowed = [
       'image/png',
@@ -148,7 +148,7 @@ app.post('/api/curriculum/custom-chapter', async (req, res) => {
 // ---------------------------------------------------------------------------
 // Upload Chapter Images / PDFs + Real OCR Extraction
 // ---------------------------------------------------------------------------
-app.post('/api/ocr/extract', upload.array('files', 10), async (req, res) => {
+app.post('/api/ocr/extract', upload.array('files', 100), async (req, res) => {
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({ error: 'Please upload at least one image or PDF file.' });

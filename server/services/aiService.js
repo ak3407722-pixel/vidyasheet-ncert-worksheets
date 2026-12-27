@@ -214,7 +214,10 @@ async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, jsonM
 
     const body = {
       contents: [{ role: 'user', parts }],
-      ...(jsonMode ? { generationConfig: { responseMimeType: 'application/json' } } : {}),
+      generationConfig: {
+        maxOutputTokens: 65536,
+        ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+      },
     };
     if (systemPrompt) {
       body.systemInstruction = { parts: [{ text: systemPrompt }] };
@@ -486,7 +489,7 @@ export async function generateEducationalContent(params) {
       ? `NCERT Textbook Context:\n- Class: Class ${classNum}\n- Subject: ${subject}\n- Textbook: ${textbookTitle || 'NCERT Textbook'} (${editionName || 'NCERT'})\n- Selected Chapter(s):\n${chapterSummary}`
       : `Class: Class ${classNum || 'Primary/Middle School'}\nSubject: ${subject || 'General Studies'}`,
     hasUploaded
-      ? `\nPRIORITY UPLOADED TEXTBOOK CONTENT (You MUST base questions/notes primarily on this exact text — do NOT invent unrelated facts or questions outside this content):\n"""\n${uploadedText.slice(0, 14000)}\n"""`
+      ? `\nPRIORITY UPLOADED TEXTBOOK CONTENT (You MUST base questions/notes primarily on this exact text — do NOT invent unrelated facts or questions outside this content):\n"""\n${uploadedText.slice(0, 120000)}\n"""`
       : '',
   ]
     .filter(Boolean)
@@ -560,7 +563,7 @@ Return ONLY a valid JSON object with this exact structure:
   let sumCounts = 0;
 
   for (const [key, val] of Object.entries(questionBreakdown || {})) {
-    const count = Number(val) || 0;
+    const count = Math.max(0, Math.floor(Number(val) || 0));
     if (count <= 0) continue;
     if (isObjectiveOnly && !OBJECTIVE_TYPES.includes(key)) continue;
     requestedCounts[key] = count;
@@ -568,24 +571,52 @@ Return ONLY a valid JSON object with this exact structure:
   }
 
   if (sumCounts === 0) {
-    const target = Math.max(5, Math.min(40, Number(totalQuestions) || 15));
+    const target = Math.max(1, Math.floor(Number(totalQuestions) || 15));
     if (isObjectiveOnly) {
-      requestedCounts.mcq = Math.max(2, Math.round(target * 0.35));
-      requestedCounts.fill_blanks = Math.max(1, Math.round(target * 0.25));
-      requestedCounts.true_false = Math.max(1, Math.round(target * 0.2));
-      requestedCounts.one_word = Math.max(1, target - requestedCounts.mcq - requestedCounts.fill_blanks - requestedCounts.true_false);
+      requestedCounts.mcq = Math.max(1, Math.round(target * 0.35));
+      requestedCounts.fill_blanks = Math.max(0, Math.round(target * 0.25));
+      requestedCounts.true_false = Math.max(0, Math.round(target * 0.2));
+      requestedCounts.one_word = Math.max(
+        0,
+        target - requestedCounts.mcq - requestedCounts.fill_blanks - requestedCounts.true_false
+      );
     } else {
-      requestedCounts.mcq = Math.max(2, Math.round(target * 0.25));
-      requestedCounts.fill_blanks = Math.max(2, Math.round(target * 0.15));
-      requestedCounts.true_false = Math.max(2, Math.round(target * 0.15));
-      requestedCounts.short_answer = Math.max(2, Math.round(target * 0.25));
-      requestedCounts.long_answer = Math.max(1, target - requestedCounts.mcq - requestedCounts.fill_blanks - requestedCounts.true_false - requestedCounts.short_answer);
+      requestedCounts.mcq = Math.max(1, Math.round(target * 0.25));
+      requestedCounts.fill_blanks = Math.max(0, Math.round(target * 0.15));
+      requestedCounts.true_false = Math.max(0, Math.round(target * 0.15));
+      requestedCounts.short_answer = Math.max(0, Math.round(target * 0.25));
+      requestedCounts.long_answer = Math.max(
+        0,
+        target - requestedCounts.mcq - requestedCounts.fill_blanks - requestedCounts.true_false - requestedCounts.short_answer
+      );
     }
+    sumCounts = Object.values(requestedCounts).reduce((a, b) => a + b, 0);
   }
 
-  const breakdownLines = Object.entries(requestedCounts)
-    .map(([type, count]) => `- ${type} (${QUESTION_TYPE_LABELS[type] || type}): exactly ${count} question(s)`)
-    .join('\n');
+  // Split large question requests into batches of up to 25 questions each so even 50-200+ question sheets
+  // generate cleanly without JSON truncation or repetition
+  const BATCH_SIZE = 25;
+  const batches = [];
+  let currentBatch = {};
+  let currentBatchTotal = 0;
+
+  for (const [type, totalForType] of Object.entries(requestedCounts)) {
+    let remaining = totalForType;
+    while (remaining > 0) {
+      const space = BATCH_SIZE - currentBatchTotal;
+      const take = Math.min(remaining, space);
+      currentBatch[type] = (currentBatch[type] || 0) + take;
+      currentBatchTotal += take;
+      remaining -= take;
+
+      if (currentBatchTotal >= BATCH_SIZE) {
+        batches.push(currentBatch);
+        currentBatch = {};
+        currentBatchTotal = 0;
+      }
+    }
+  }
+  if (currentBatchTotal > 0) batches.push(currentBatch);
 
   const systemPrompt = `You are an expert Indian NCERT teacher and school examination paper setter for Classes 1 to 8.
 Generate a high-quality, factually 100% accurate, printable ${mode === 'practice' ? 'Practice Sheet' : isObjectiveOnly ? 'Objective Question Paper' : 'Worksheet'}.
@@ -601,16 +632,36 @@ STRICT EDUCATIONAL RULES:
 8. Always include accurate "answer" (and brief "explanation" if helpful) for every question so the separate Answer Key page is complete and accurate.
 9. Return ONLY valid JSON.`;
 
-  const userPrompt = `${sourceBlock}
+  const mergedByType = new Map();
+  const generatedStems = [];
+  let resolvedTitle = worksheetTitle || '';
+  let resolvedInstructions = null;
+  let resolvedTime = '';
 
-Generation Specifications:
+  for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+    const batchCounts = batches[bIdx];
+    const breakdownLines = Object.entries(batchCounts)
+      .map(([type, count]) => `- ${type} (${QUESTION_TYPE_LABELS[type] || type}): exactly ${count} question(s)`)
+      .join('\n');
+
+    const avoidBlock =
+      generatedStems.length > 0
+        ? `\nDO NOT repeat any of these already-generated questions:\n${generatedStems
+            .slice(-60)
+            .map((t, i) => `${i + 1}. ${t}`)
+            .join('\n')}\n`
+        : '';
+
+    const userPrompt = `${sourceBlock}
+
+Generation Specifications (Part ${bIdx + 1} of ${batches.length}):
 - Mode: ${mode}
 - Difficulty: ${difficulty}
 - Output Language: ${outputLanguage}
 - Include Marks: ${includeMarks ? 'Yes (assign realistic Indian school marks: 1 mark for objective/one-word/fill/T-F, 2 marks for very short/give reasons, 3 marks for short answer, 4-5 marks for long answer/match)' : 'No'}
-- Exact Question Breakdown Required:
+- Exact Question Breakdown Required in this part:
 ${breakdownLines}
-
+${avoidBlock}
 Return ONLY a valid JSON object with this exact schema:
 {
   "title": "${worksheetTitle || `${mode === 'practice' ? 'Practice Sheet' : isObjectiveOnly ? 'Objective Assessment' : 'Chapter Worksheet'}`}",
@@ -618,7 +669,7 @@ Return ONLY a valid JSON object with this exact schema:
     "Read all questions carefully before answering.",
     "All questions are compulsory."
   ],
-  "estimatedTime": "40 Minutes",
+  "estimatedTime": "${Math.max(20, Math.round(sumCounts * 2.5))} Minutes",
   "sections": [
     {
       "id": "sec-1",
@@ -641,35 +692,59 @@ Return ONLY a valid JSON object with this exact schema:
   ]
 }`;
 
-  const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.4, apiKeyOverride });
+    const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.4, apiKeyOverride });
+    if (!resolvedTitle && parsed.title) resolvedTitle = parsed.title;
+    if (!resolvedInstructions && Array.isArray(parsed.instructions)) resolvedInstructions = parsed.instructions;
+    if (!resolvedTime && parsed.estimatedTime) resolvedTime = parsed.estimatedTime;
 
-  let qCounter = 1;
-  const rawSections = Array.isArray(parsed.sections) ? parsed.sections : [];
-  const sections = rawSections
-    .filter((s) => !isObjectiveOnly || OBJECTIVE_TYPES.includes(s.type))
-    .map((sec, sIdx) => {
-      const questions = (Array.isArray(sec.questions) ? sec.questions : [])
-        .filter((q) => !isObjectiveOnly || OBJECTIVE_TYPES.includes(q.type || sec.type))
-        .map((q) => ({
-          id: q.id || `q-${qCounter++}`,
-          type: q.type || sec.type || 'short_answer',
+    const rawSections = Array.isArray(parsed.sections) ? parsed.sections : [];
+    for (const sec of rawSections) {
+      const secType = sec.type || sec.questions?.[0]?.type || 'short_answer';
+      if (isObjectiveOnly && !OBJECTIVE_TYPES.includes(secType)) continue;
+      const qs = (Array.isArray(sec.questions) ? sec.questions : []).filter(
+        (q) => !isObjectiveOnly || OBJECTIVE_TYPES.includes(q.type || secType)
+      );
+      if (qs.length === 0) continue;
+
+      if (!mergedByType.has(secType)) {
+        mergedByType.set(secType, {
+          type: secType,
+          heading: sec.heading || QUESTION_TYPE_LABELS[secType] || 'Questions',
+          instruction: sec.instruction || '',
+          questions: [],
+        });
+      }
+      const bucket = mergedByType.get(secType);
+      for (const q of qs) {
+        if (q.text) generatedStems.push(q.text.slice(0, 120));
+        bucket.questions.push({
+          type: q.type || secType,
           text: q.text || '',
           options: Array.isArray(q.options) ? q.options : [],
           pairs: Array.isArray(q.pairs) ? q.pairs : [],
-          marks: Number(q.marks) || (OBJECTIVE_TYPES.includes(q.type || sec.type) ? 1 : 2),
+          marks: Number(q.marks) || (OBJECTIVE_TYPES.includes(q.type || secType) ? 1 : 2),
           answer: q.answer || '',
           explanation: q.explanation || '',
-        }));
+        });
+      }
+    }
+  }
 
-      return {
-        id: sec.id || `sec-${sIdx + 1}`,
-        type: sec.type || questions[0]?.type || 'short_answer',
-        heading: sec.heading || QUESTION_TYPE_LABELS[sec.type] || `Section ${String.fromCharCode(65 + sIdx)}`,
-        instruction: sec.instruction || '',
-        questions,
-      };
-    })
-    .filter((s) => s.questions.length > 0);
+  let qCounter = 1;
+  const sections = Array.from(mergedByType.values()).map((sec, sIdx) => {
+    const letter = String.fromCharCode(65 + (sIdx % 26));
+    const cleanTitle = sec.heading.replace(/^Section\s+[A-Z]\s*[:\-–]\s*/i, '');
+    return {
+      id: `sec-${sIdx + 1}`,
+      type: sec.type,
+      heading: `Section ${letter}: ${cleanTitle}`,
+      instruction: sec.instruction,
+      questions: sec.questions.map((q) => ({
+        ...q,
+        id: `q-${qCounter++}`,
+      })),
+    };
+  });
 
   const totalMarks = sections.reduce(
     (sum, s) => sum + s.questions.reduce((qs, q) => qs + (Number(q.marks) || 1), 0),
@@ -678,12 +753,13 @@ Return ONLY a valid JSON object with this exact schema:
 
   return {
     kind: 'worksheet',
-    title: parsed.title || worksheetTitle || 'NCERT Worksheet',
+    title: resolvedTitle || worksheetTitle || 'NCERT Worksheet',
     schoolName,
-    instructions: Array.isArray(parsed.instructions)
-      ? parsed.instructions
-      : ['Read every question carefully before answering.', 'Write neat and complete answers.'],
-    estimatedTime: parsed.estimatedTime || '45 Minutes',
+    instructions: resolvedInstructions || [
+      'Read every question carefully before answering.',
+      'Write neat and complete answers.',
+    ],
+    estimatedTime: resolvedTime || `${Math.max(20, Math.round(sumCounts * 2.5))} Minutes`,
     totalMarks,
     includeAnswerKey,
     includeMarks,
