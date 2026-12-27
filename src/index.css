@@ -1,0 +1,94 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, -apple-system, sans-serif;
+    background-color: #f6f8fc;
+    color: #0f172a;
+  }
+}
+
+/* Crisp A4 Sheet Preview Styling */
+.a4-sheet {
+  width: 794px;
+  min-height: 1123px;
+  background: #ffffff;
+  color: #111827;
+  box-shadow: 0 10px 35px -10px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  padding: 46px 52px;
+  box-sizing: border-box;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.a4-sheet-wrapper {
+  overflow-x: auto;
+  padding-bottom: 12px;
+}
+
+.a4-font-small {
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.a4-font-medium {
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.a4-font-large {
+  font-size: 16px;
+  line-height: 1.72;
+}
+
+/* Writing lines for printable worksheets */
+.answer-line {
+  border-bottom: 1px dashed #94a3b8;
+  height: 24px;
+  width: 100%;
+}
+
+/* Print Stylesheet for Exact A4 Printing */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-container {
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+  }
+
+  .a4-sheet {
+    width: 210mm !important;
+    min-height: 297mm !important;
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .a4-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}
