@@ -30,6 +30,7 @@ import {
   generateEducationalContent,
   regenerateSingleQuestion,
   checkAiHealth,
+  verifyApiKey,
   AiConfigurationError,
 } from './server/services/aiService.js';
 
@@ -42,6 +43,11 @@ const HOST = process.env.HOST || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
+
+function getRequestAiKey(req) {
+  const hdr = req.headers['x-ai-api-key'];
+  return typeof hdr === 'string' ? hdr.trim() : '';
+}
 
 // Configure Multer in-memory upload for images & PDFs (up to 10 files, 15MB each)
 const upload = multer({
@@ -67,14 +73,20 @@ const upload = multer({
 // ---------------------------------------------------------------------------
 // Health & System Status
 // ---------------------------------------------------------------------------
-app.get('/api/health', async (_req, res) => {
-  const ai = await checkAiHealth();
+app.get('/api/health', async (req, res) => {
+  const ai = await checkAiHealth(getRequestAiKey(req));
   res.json({
     status: 'ok',
     database: getDbMode(),
     ai,
     curriculum: getCurriculumSummary(),
   });
+});
+
+app.post('/api/ai/verify', async (req, res) => {
+  const apiKey = (req.body?.apiKey || getRequestAiKey(req) || '').trim();
+  const result = await verifyApiKey(apiKey);
+  res.status(result.ready ? 200 : 400).json(result);
 });
 
 // ---------------------------------------------------------------------------
@@ -142,7 +154,7 @@ app.post('/api/ocr/extract', upload.array('files', 10), async (req, res) => {
       return res.status(400).json({ error: 'Please upload at least one image or PDF file.' });
     }
     const ocrLanguage = req.body?.ocrLanguage || 'eng';
-    const result = await processUploadedFiles(req.files, ocrLanguage);
+    const result = await processUploadedFiles(req.files, ocrLanguage, getRequestAiKey(req));
 
     const saved = await saveUploadRecord({
       files: result.files.map((f) => ({
@@ -209,6 +221,7 @@ app.post('/api/generate', async (req, res) => {
       ...payload,
       editionName: editionObj?.name || payload.edition,
       uploadedText,
+      apiKeyOverride: getRequestAiKey(req),
     });
 
     // Automatically persist every generated worksheet/notes to History DB!
@@ -264,6 +277,7 @@ app.post('/api/regenerate-question', async (req, res) => {
     const question = await regenerateSingleQuestion({
       ...payload,
       uploadedText,
+      apiKeyOverride: getRequestAiKey(req),
     });
     res.json({ question });
   } catch (err) {

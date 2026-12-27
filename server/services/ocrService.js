@@ -73,7 +73,7 @@ function analyzeExtractedTextLocally(rawText) {
  *  - Images: try Gemini Multimodal Vision OCR if AI is configured and active;
  *    always fall back to real local Tesseract.js OCR (supports English & Hindi).
  */
-export async function processUploadedFiles(files, ocrLanguage = 'eng') {
+export async function processUploadedFiles(files, ocrLanguage = 'eng', apiKeyOverride = '') {
   const perFileResults = [];
   const allTexts = [];
   let usedEngine = 'tesseract';
@@ -126,6 +126,7 @@ export async function processUploadedFiles(files, ocrLanguage = 'eng') {
           buffer: file.buffer,
           mimeType: mime || 'image/png',
           ocrLanguage,
+          apiKeyOverride,
         });
         if (visionText && visionText.trim().length > 10) {
           extracted = visionText.trim();

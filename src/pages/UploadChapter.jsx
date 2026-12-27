@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 
-export default function UploadChapter() {
+export default function UploadChapter({ onOpenAiSettings }) {
   const navigate = useNavigate();
 
   const [files, setFiles] = useState([]);
@@ -97,6 +97,9 @@ export default function UploadChapter() {
       navigate(`/editor/${res.worksheet.id}`);
     } catch (err) {
       setError(err.message || 'Failed to generate worksheet from uploaded chapter.');
+      if (err.code === 'AI_NOT_CONFIGURED' || err.code === 'AI_KEY_INVALID') {
+        onOpenAiSettings?.();
+      }
     } finally {
       setGenerating(false);
     }

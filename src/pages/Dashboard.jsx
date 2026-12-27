@@ -76,7 +76,7 @@ const FEATURE_CARDS = [
   },
 ];
 
-export default function Dashboard({ aiStatus }) {
+export default function Dashboard({ aiStatus, onOpenAiSettings }) {
   const navigate = useNavigate();
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
@@ -91,19 +91,29 @@ export default function Dashboard({ aiStatus }) {
 
   return (
     <div className="space-y-8">
-      {/* AI Configuration Notice if key invalid/missing */}
+      {/* Friendly AI Key Setup Prompt */}
       {aiStatus && !aiStatus.ready && (
         <div
           role="alert"
-          className="rounded-2xl border border-amber-300 bg-amber-50 px-5 py-4 flex items-start gap-3.5 text-amber-950 shadow-xs"
+          className="rounded-2xl border border-amber-300 bg-gradient-to-r from-amber-50 to-orange-50 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-amber-950 shadow-xs"
         >
-          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-          <div className="text-sm">
-            <p className="font-bold">AI API Key Attention Required</p>
-            <p className="text-amber-800 mt-0.5 leading-relaxed">
-              {aiStatus.message} You can browse all NCERT Classes 1–8 chapters, run local OCR on uploaded chapter images, and edit/export saved worksheets immediately. To generate new worksheets with AI, configure a valid <code className="px-1.5 py-0.5 bg-amber-100 rounded text-xs font-mono">GEMINI_API_KEY</code> (or <code className="px-1.5 py-0.5 bg-amber-100 rounded text-xs font-mono">OPENAI_API_KEY</code>) on the backend.
-            </p>
+          <div className="flex items-start gap-3 text-sm">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Connect Your Free Google Gemini API Key to Generate Worksheets</p>
+              <p className="text-amber-800 text-xs mt-0.5 leading-relaxed">
+                Takes 30 seconds — get a free key from Google AI Studio and paste it once to unlock AI Worksheets, Practice Sheets, Objective Papers, and Revision Notes.
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={onOpenAiSettings}
+            className="shrink-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-brand-700 hover:bg-brand-800 text-white text-xs font-bold shadow-sm transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            Connect Free AI Key
+          </button>
         </div>
       )}
 

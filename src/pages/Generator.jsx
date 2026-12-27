@@ -62,7 +62,7 @@ function buildDefaultCounts(list) {
   }, {});
 }
 
-export default function Generator() {
+export default function Generator({ onOpenAiSettings }) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -338,6 +338,9 @@ export default function Generator() {
       navigate(`/editor/${res.worksheet.id}`);
     } catch (err) {
       setError(err.message || 'Failed to generate worksheet. Please check your configuration.');
+      if (err.code === 'AI_NOT_CONFIGURED' || err.code === 'AI_KEY_INVALID') {
+        onOpenAiSettings?.();
+      }
     } finally {
       clearInterval(interval);
       setGenerating(false);

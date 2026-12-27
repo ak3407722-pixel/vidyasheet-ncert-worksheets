@@ -25,7 +25,7 @@ const NAV_ITEMS = [
   { to: '/history', label: 'Saved History', icon: History },
 ];
 
-export default function Layout({ children, aiStatus }) {
+export default function Layout({ children, aiStatus, onOpenAiSettings }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   const currentMode = new URLSearchParams(location.search).get('mode');
@@ -91,18 +91,23 @@ export default function Layout({ children, aiStatus }) {
             <p className="text-[11px] text-slate-600 leading-relaxed">
               Supports New NCF-SE (2024–27) &amp; Classic Rationalised textbooks in English, Hindi &amp; Sanskrit.
             </p>
-            {aiStatus && (
-              <div className="mt-2.5 pt-2 border-t border-indigo-100/80 flex items-center gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={onOpenAiSettings}
+              className="mt-2.5 pt-2 w-full border-t border-indigo-100/80 flex items-center justify-between gap-2 text-[11px] hover:opacity-80"
+            >
+              <span className="flex items-center gap-2">
                 <span
                   className={`w-2 h-2 rounded-full shrink-0 ${
-                    aiStatus.ready ? 'bg-emerald-500' : 'bg-amber-500'
+                    aiStatus?.ready ? 'bg-emerald-500' : 'bg-amber-500'
                   }`}
                 />
-                <span className={aiStatus.ready ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
-                  {aiStatus.ready ? 'AI Generator Ready' : 'AI Key Setup Needed'}
+                <span className={aiStatus?.ready ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>
+                  {aiStatus?.ready ? 'AI Connected' : 'Connect AI Key'}
                 </span>
-              </div>
-            )}
+              </span>
+              <span className="text-brand-700 font-bold underline">Setup</span>
+            </button>
           </div>
         </div>
       </aside>
@@ -174,13 +179,27 @@ export default function Layout({ children, aiStatus }) {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenAiSettings}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors ${
+                aiStatus?.ready
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${aiStatus?.ready ? 'bg-emerald-500' : 'bg-amber-500'}`}
+              />
+              {aiStatus?.ready ? 'AI Ready' : 'Connect AI Key'}
+            </button>
             <Link
               to="/upload"
-              className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-colors"
+              className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-colors"
             >
               <Upload className="w-3.5 h-3.5 text-brand-600" />
-              Upload Chapter Photo
+              Upload Photo
             </Link>
             <Link
               to="/generate?mode=mixed"

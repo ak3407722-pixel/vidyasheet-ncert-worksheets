@@ -1,18 +1,47 @@
 const API_BASE = '/api';
+const AI_KEY_STORAGE = 'vidyasheet_ai_api_key';
+
+export function getStoredAiKey() {
+  try {
+    return window.localStorage.getItem(AI_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredAiKey(key) {
+  try {
+    const trimmed = (key || '').trim();
+    if (trimmed) {
+      window.localStorage.setItem(AI_KEY_STORAGE, trimmed);
+    } else {
+      window.localStorage.removeItem(AI_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearStoredAiKey() {
+  setStoredAiKey('');
+}
 
 async function request(path, options = {}) {
   const hasJsonBody = options.body !== undefined && !(options.body instanceof FormData);
+  const storedKey = getStoredAiKey();
+
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
       ...(hasJsonBody ? { 'Content-Type': 'application/json' } : {}),
+      ...(storedKey ? { 'X-AI-Api-Key': storedKey } : {}),
       ...(options.headers || {}),
     },
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.error || `Request failed with status ${res.status}`);
+    const err = new Error(data.error || data.message || `Request failed with status ${res.status}`);
     err.status = res.status;
     err.code = data.code;
     throw err;
@@ -22,6 +51,12 @@ async function request(path, options = {}) {
 
 export const api = {
   getHealth: () => request('/health'),
+
+  verifyAiKey: (apiKey) =>
+    request('/ai/verify', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey }),
+    }),
 
   getCurriculumSummary: () => request('/curriculum/summary'),
 

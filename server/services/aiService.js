@@ -1,10 +1,12 @@
 /**
  * AI Worksheet, Practice Sheet & Revision Notes Generation Service
- * Supports Google Gemini API (native & OpenAI-compatible) and OpenAI API.
- * Enforces strict NCERT accuracy, uploaded-content grounding, and clean error reporting.
+ * Supports Google Gemini native REST API (generateContent) and OpenAI API.
+ * Accepts either server environment keys (GEMINI_API_KEY / OPENAI_API_KEY)
+ * or a user-supplied browser session key via request header (never logged or stored).
  */
 
 const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const FALLBACK_GEMINI_MODEL = 'gemini-2.0-flash';
 const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
 
 export class AiConfigurationError extends Error {
@@ -16,41 +18,57 @@ export class AiConfigurationError extends Error {
   }
 }
 
-function getProviderConfig() {
+function getProviderConfig(apiKeyOverride = '') {
+  const override = (apiKeyOverride || '').trim();
+  if (override) {
+    if (override.startsWith('sk-')) {
+      return { provider: 'openai', apiKey: override, model: DEFAULT_OPENAI_MODEL, source: 'browser' };
+    }
+    return { provider: 'gemini', apiKey: override, model: DEFAULT_GEMINI_MODEL, source: 'browser' };
+  }
+
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
 
   if (geminiKey) {
-    return { provider: 'gemini', apiKey: geminiKey, model: DEFAULT_GEMINI_MODEL };
+    return { provider: 'gemini', apiKey: geminiKey, model: DEFAULT_GEMINI_MODEL, source: 'server' };
   }
   if (openaiKey) {
-    return { provider: 'openai', apiKey: openaiKey, model: DEFAULT_OPENAI_MODEL };
+    return { provider: 'openai', apiKey: openaiKey, model: DEFAULT_OPENAI_MODEL, source: 'server' };
   }
   return null;
 }
 
-export async function checkAiHealth() {
-  const cfg = getProviderConfig();
+export async function verifyApiKey(apiKey) {
+  const cfg = getProviderConfig(apiKey);
   if (!cfg) {
     return {
       configured: false,
       ready: false,
       provider: null,
-      message: 'No AI API key configured. Set GEMINI_API_KEY (or OPENAI_API_KEY) on the server.',
+      code: 'AI_NOT_CONFIGURED',
+      message: 'Connect your free Google Gemini API key to generate AI worksheets and revision notes.',
     };
   }
 
   try {
     if (cfg.provider === 'gemini') {
       const res = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/openai/models',
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
         {
-          headers: { Authorization: `Bearer ${cfg.apiKey}` },
-          signal: AbortSignal.timeout(6000),
+          headers: { 'x-goog-api-key': cfg.apiKey },
+          signal: AbortSignal.timeout(7000),
         }
       );
       if (res.ok) {
-        return { configured: true, ready: true, provider: 'gemini', model: cfg.model };
+        return {
+          configured: true,
+          ready: true,
+          provider: 'gemini',
+          model: cfg.model,
+          source: cfg.source,
+          message: 'Google Gemini AI is connected and ready.',
+        };
       }
       const errText = await res.text();
       return {
@@ -58,22 +76,27 @@ export async function checkAiHealth() {
         ready: false,
         provider: 'gemini',
         model: cfg.model,
+        source: cfg.source,
         code: 'AI_KEY_INVALID',
-        message: errText.includes('API key')
-          ? 'The configured GEMINI_API_KEY was rejected by Google Gemini API. Please configure a valid Gemini API key.'
+        message: errText.includes('API key') || res.status === 400 || res.status === 403
+          ? 'This Gemini API key was rejected by Google. Please check or create a fresh key from Google AI Studio.'
           : `Gemini API check returned HTTP ${res.status}.`,
       };
     } else {
       const res = await fetch('https://api.openai.com/v1/models', {
         headers: { Authorization: `Bearer ${cfg.apiKey}` },
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(7000),
       });
       return {
         configured: true,
         ready: res.ok,
         provider: 'openai',
         model: cfg.model,
-        message: res.ok ? 'Connected' : `OpenAI API check returned HTTP ${res.status}`,
+        source: cfg.source,
+        code: res.ok ? null : 'AI_KEY_INVALID',
+        message: res.ok
+          ? 'OpenAI API is connected and ready.'
+          : 'This OpenAI API key was rejected. Please verify your key.',
       };
     }
   } catch (err) {
@@ -81,73 +104,148 @@ export async function checkAiHealth() {
       configured: true,
       ready: false,
       provider: cfg.provider,
+      source: cfg.source,
+      code: 'AI_NETWORK_ERROR',
       message: `Unable to reach AI provider: ${err.message}`,
     };
   }
 }
 
+export async function checkAiHealth(apiKeyOverride = '') {
+  return verifyApiKey(apiKeyOverride);
+}
+
 /**
- * Low-level LLM JSON call
+ * Call Gemini Native generateContent endpoint (with automatic fallback model on 404)
  */
-async function callAiJson({ systemPrompt, userPrompt, temperature = 0.4 }) {
-  const cfg = getProviderConfig();
-  if (!cfg) {
-    throw new AiConfigurationError(
-      'AI generation requires a valid GEMINI_API_KEY or OPENAI_API_KEY in the server environment.',
-      'AI_NOT_CONFIGURED',
-      503
-    );
+async function callGeminiNative({ apiKey, model, systemPrompt, userPrompt, temperature = 0.4, jsonMode = true, inlineImage = null }) {
+  const tryModel = async (targetModel) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`;
+    const parts = [{ text: userPrompt }];
+    if (inlineImage) {
+      parts.push({
+        inlineData: {
+          mimeType: inlineImage.mimeType,
+          data: inlineImage.base64,
+        },
+      });
+    }
+
+    const body = {
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        temperature,
+        ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+      },
+    };
+    if (systemPrompt) {
+      body.systemInstruction = { parts: [{ text: systemPrompt }] };
+    }
+
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(body),
+    });
+  };
+
+  let res = await tryModel(model);
+  if (res.status === 404 && model !== FALLBACK_GEMINI_MODEL) {
+    res = await tryModel(FALLBACK_GEMINI_MODEL);
   }
-
-  const endpoint =
-    cfg.provider === 'gemini'
-      ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
-      : 'https://api.openai.com/v1/chat/completions';
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${cfg.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: cfg.model,
-      temperature,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
 
   if (!res.ok) {
     const raw = await res.text();
-    if (res.status === 400 || res.status === 401 || raw.includes('API key') || raw.includes('API_KEY_INVALID')) {
+    if (res.status === 400 || res.status === 401 || res.status === 403 || raw.includes('API_KEY_INVALID') || raw.includes('API key')) {
       throw new AiConfigurationError(
-        `Your ${cfg.provider.toUpperCase()} API key was rejected (${res.status}). Please update ${cfg.provider === 'gemini' ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY'} with a valid API key.`,
+        'Your Gemini API key was rejected by Google. Please open "AI Key Settings" and enter a valid Gemini API key from Google AI Studio.',
         'AI_KEY_INVALID',
         401
       );
     }
     if (res.status === 429) {
       throw new AiConfigurationError(
-        'AI API rate limit reached. Please wait a moment and try again.',
+        'Gemini API rate limit reached. Please wait 20–30 seconds and try again.',
         'AI_RATE_LIMITED',
         429
       );
     }
     throw new AiConfigurationError(
-      `AI generation service error (HTTP ${res.status}): ${raw.slice(0, 240)}`,
+      `Gemini AI error (HTTP ${res.status}): ${raw.slice(0, 240)}`,
       'AI_UPSTREAM_ERROR',
       502
     );
   }
 
   const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new AiConfigurationError('AI provider returned an empty response.', 'AI_EMPTY_RESPONSE', 502);
+  const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+  if (!text) {
+    throw new AiConfigurationError('Gemini returned an empty response. Please try again.', 'AI_EMPTY_RESPONSE', 502);
+  }
+  return text;
+}
+
+/**
+ * Low-level LLM JSON call
+ */
+async function callAiJson({ systemPrompt, userPrompt, temperature = 0.4, apiKeyOverride = '' }) {
+  const cfg = getProviderConfig(apiKeyOverride);
+  if (!cfg) {
+    throw new AiConfigurationError(
+      'AI API key required. Click "Connect Free AI Key" at the top to add your Google Gemini API key.',
+      'AI_NOT_CONFIGURED',
+      401
+    );
+  }
+
+  let content = '';
+  if (cfg.provider === 'gemini') {
+    content = await callGeminiNative({
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      systemPrompt,
+      userPrompt,
+      temperature,
+      jsonMode: true,
+    });
+  } else {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const raw = await res.text();
+      if (res.status === 401 || res.status === 403) {
+        throw new AiConfigurationError(
+          'Your OpenAI API key was rejected. Please update your key in AI Key Settings.',
+          'AI_KEY_INVALID',
+          401
+        );
+      }
+      if (res.status === 429) {
+        throw new AiConfigurationError('OpenAI rate limit reached. Please wait and try again.', 'AI_RATE_LIMITED', 429);
+      }
+      throw new AiConfigurationError(`OpenAI error (HTTP ${res.status}): ${raw.slice(0, 240)}`, 'AI_UPSTREAM_ERROR', 502);
+    }
+
+    const data = await res.json();
+    content = data?.choices?.[0]?.message?.content || '';
   }
 
   const cleaned = content
@@ -168,16 +266,15 @@ async function callAiJson({ systemPrompt, userPrompt, temperature = 0.4 }) {
 }
 
 /**
- * Multimodal Vision OCR for textbook page images (used first, falls back to Tesseract)
+ * Multimodal Vision OCR for textbook page images (falls back cleanly to Tesseract.js if unavailable)
  */
-export async function callVisionExtract({ buffer, mimeType, ocrLanguage }) {
-  const cfg = getProviderConfig();
+export async function callVisionExtract({ buffer, mimeType, ocrLanguage, apiKeyOverride = '' }) {
+  const cfg = getProviderConfig(apiKeyOverride);
   if (!cfg) {
     throw new AiConfigurationError('No AI key for vision OCR', 'AI_NOT_CONFIGURED', 503);
   }
 
   const base64 = buffer.toString('base64');
-  const dataUrl = `data:${mimeType};base64,${base64}`;
   const langHint =
     ocrLanguage === 'hin'
       ? 'Hindi (Devanagari script)'
@@ -185,12 +282,21 @@ export async function callVisionExtract({ buffer, mimeType, ocrLanguage }) {
         ? 'English and Hindi'
         : 'English';
 
-  const endpoint =
-    cfg.provider === 'gemini'
-      ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
-      : 'https://api.openai.com/v1/chat/completions';
+  const prompt = `Transcribe ALL textbook text from this scanned/photographed page accurately in ${langHint}. Preserve headings, numbered lists, definitions, tables, and key boxed notes. Do not add commentary — return only the transcribed textbook text.`;
 
-  const res = await fetch(endpoint, {
+  if (cfg.provider === 'gemini') {
+    return callGeminiNative({
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      userPrompt: prompt,
+      temperature: 0.1,
+      jsonMode: false,
+      inlineImage: { mimeType: mimeType || 'image/png', base64 },
+    });
+  }
+
+  const dataUrl = `data:${mimeType || 'image/png'};base64,${base64}`;
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -203,14 +309,8 @@ export async function callVisionExtract({ buffer, mimeType, ocrLanguage }) {
         {
           role: 'user',
           content: [
-            {
-              type: 'text',
-              text: `Transcribe ALL textbook text from this scanned/photographed page accurately in ${langHint}. Preserve headings, numbered lists, definitions, tables, and key boxed notes. Do not add commentary — return only the transcribed textbook text.`,
-            },
-            {
-              type: 'image_url',
-              image_url: { url: dataUrl },
-            },
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: dataUrl } },
           ],
         },
       ],
@@ -247,7 +347,7 @@ export async function generateEducationalContent(params) {
     textbookTitle,
     editionName,
     chapters = [],
-    mode = 'mixed', // 'mixed' | 'objective' | 'notes' | 'practice'
+    mode = 'mixed',
     difficulty = 'Medium',
     outputLanguage = 'English',
     includeAnswerKey = true,
@@ -257,6 +357,7 @@ export async function generateEducationalContent(params) {
     questionBreakdown = {},
     totalQuestions = 15,
     uploadedText = '',
+    apiKeyOverride = '',
     notesSections = [
       'summary',
       'definitions',
@@ -339,7 +440,7 @@ Return ONLY a valid JSON object with this exact structure:
   ]
 }`;
 
-    const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.35 });
+    const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.35, apiKeyOverride });
     return {
       kind: 'notes',
       title: parsed.title || worksheetTitle || 'Chapter Revision Notes',
@@ -358,7 +459,6 @@ Return ONLY a valid JSON object with this exact structure:
     };
   }
 
-  // Worksheet / Practice Sheet / Objective / Mixed Mode
   const isObjectiveOnly = mode === 'objective';
   const requestedCounts = {};
   let sumCounts = 0;
@@ -371,7 +471,6 @@ Return ONLY a valid JSON object with this exact structure:
     sumCounts += count;
   }
 
-  // Default balanced breakdown if none explicitly specified
   if (sumCounts === 0) {
     const target = Math.max(5, Math.min(40, Number(totalQuestions) || 15));
     if (isObjectiveOnly) {
@@ -401,7 +500,7 @@ STRICT EDUCATIONAL RULES:
 3. Age-Appropriate Level: Calibrate reading level and question complexity for Class ${classNum || 5} at "${difficulty}" difficulty.
 4. Zero Repetition: Every single question must test a distinct concept/fact from the chapter.
 5. ${isObjectiveOnly ? 'OBJECTIVE ONLY: Include ONLY objective questions (mcq, true_false, fill_blanks, match_following, choose_correct, one_word). NEVER include descriptive, short_answer, long_answer, or give_reasons questions!' : 'Include the exact requested mix of question types.'}
-6. For "match_following", provide "pairs": [{"left": "...", "right": "..."}] (4 to 5 pairs) where "answer" lists the exact correct matching pairs (e.g., "1-c, 2-a, 3-d, 4-b") and "rightColumn" is shuffled.
+6. For "match_following", provide "pairs": [{"left": "...", "right": "..."}] (4 to 5 pairs) where "answer" lists the exact correct matching pairs (e.g., "1-c, 2-a, 3-d, 4-b") and right items are shuffled.
 7. For "mcq" and "choose_correct", provide exactly 4 clear options in "options": ["...", "...", "...", "..."].
 8. Always include accurate "answer" (and brief "explanation" if helpful) for every question so the separate Answer Key page is complete and accurate.
 9. Return ONLY valid JSON.`;
@@ -444,26 +543,10 @@ Return ONLY a valid JSON object with this exact schema:
       ]
     }
   ]
-}
-
-For match_following questions, structure each question object as:
-{
-  "id": "q-m1",
-  "type": "match_following",
-  "text": "Match the items in Column A with Column B:",
-  "pairs": [
-    { "left": "Item 1", "right": "Shuffled Match A" },
-    { "left": "Item 2", "right": "Shuffled Match B" },
-    { "left": "Item 3", "right": "Shuffled Match C" },
-    { "left": "Item 4", "right": "Shuffled Match D" }
-  ],
-  "marks": 4,
-  "answer": "1 — Correct Match, 2 — Correct Match, 3 — Correct Match, 4 — Correct Match"
 }`;
 
-  const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.4 });
+  const parsed = await callAiJson({ systemPrompt, userPrompt, temperature: 0.4, apiKeyOverride });
 
-  // Normalize sections & enforce Objective-only constraint defensively
   let qCounter = 1;
   const rawSections = Array.isArray(parsed.sections) ? parsed.sections : [];
   const sections = rawSections
@@ -523,6 +606,7 @@ export async function regenerateSingleQuestion({
   marks = 1,
   existingQuestions = [],
   uploadedText = '',
+  apiKeyOverride = '',
 }) {
   const chapterNames = chapters.map((c) => `Chapter ${c.number}: ${c.displayTitle || c.title}`).join(', ');
   const existingList = existingQuestions.slice(0, 25).map((q, i) => `${i + 1}. ${q}`).join('\n');
@@ -552,7 +636,7 @@ Return ONLY valid JSON:
   "explanation": "Brief explanation"
 }`;
 
-  const q = await callAiJson({ systemPrompt, userPrompt, temperature: 0.7 });
+  const q = await callAiJson({ systemPrompt, userPrompt, temperature: 0.7, apiKeyOverride });
   return {
     type: q.type || questionType,
     text: q.text || '',
